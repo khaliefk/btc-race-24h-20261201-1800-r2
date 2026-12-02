@@ -18,6 +18,20 @@ Strategy sketch (long only, one symbol):
   Losing streaks and failed reversal entries trigger longer cooldowns and
   a stricter efficiency gate.
 
+Race-window hardening:
+- Bookkeeping is fill-aware. Every order carries a client_id and its
+  intended state change (open, add stage, scale-out, exit bookkeeping)
+  is applied only when that order's fill arrives in the next batch. A
+  rejected order consumes no stage, lock, streak or cooldown, and its
+  signal is re-evaluated on the next bar.
+- A scale-out and an add never share a reply; the add waits a bar.
+- The reversal door also requires price within 1% under the slow EMA,
+  so it does not catch a knife far below the trend.
+- If no trade has filled by bar 1200 of the window, one small
+  trend-aligned long (25% of equity, normal hard stop) is taken so the
+  entry meets the one-trade guardrail; near bar 1360 it is taken
+  regardless of alignment.
+
 Deterministic: no clock, no network, no files, no randomness. Prices are
 read from each batch's bar; orders fill at the next bar's open per the
 bars-replay/v1 protocol.
@@ -46,7 +60,7 @@ WARM_BARS = 45
 
 # --- sizing ---
 ENTRY_FRAC = 0.65        # trend breakout entry
-REVERSAL_FRAC = 0.65     # higher-low reversal entry
+REVERSAL_FRAC = 0.45     # higher-low reversal entry (smaller: counter-trend risk)
 DIP_FRAC = 0.65          # dip entry inside an uptrend
 ADD1_TARGET = 0.85       # equity fraction after continuation add
 FULL_TARGET = 0.97       # equity fraction after second add
@@ -84,6 +98,11 @@ REVERSAL_COOLDOWN_BARS = 240
 PEAK_GUARD_BARS = 240
 PEAK_GUARD_TOL_BPS = 15.0
 
+# --- zero-trade guard (race guardrail needs at least one filled trade) ---
+FALLBACK_BAR = 1200        # scored bar index: start looking for a fallback trade
+FALLBACK_FORCE_BAR = 1360  # scored bar index: take it even without trend alignment
+FALLBACK_FRAC = 0.25       # equity fraction for the fallback trade
+
 
 class Bot:
     def __init__(self, state):
@@ -104,6 +123,13 @@ class Bot:
         self.peak = None
         self.scaled_out = False
         self.pending_exit = None  # (reason, unreal_bps, peak) once a sell is sent
+        # fill-aware bookkeeping: orders sent last bar, keyed by client_id.
+        # State changes (stage, scaled_out, streaks, cooldowns) are applied
+        # only when the fill for that client_id arrives in the next batch;
+        # a rejected order changes nothing and its signal is re-evaluated.
+        self.pending = {}
+        self._cid_counter = 0
+        self.trades_filled = 0    # filled buys so far (zero-trade guard)
         # risk guards
         self.cooldown_until = -1
         self.hard_cooldown_until = -1
@@ -132,7 +158,11 @@ class Bot:
             path += abs(self.closes[i] - self.closes[i - 1])
         return net / path if path > 0 else 0.0
 
-    def _buy_order(self, state, spend):
+    def _next_cid(self):
+        self._cid_counter += 1
+        return f"b{self._cid_counter}"
+
+    def _buy_order(self, state, spend, cid):
         spend = int(spend)
         if spend < MIN_NOTIONAL:
             return None
@@ -142,12 +172,63 @@ class Bot:
             spend = min(spend, depth[0] * IMPACT_CAP_BPS // 10_000)
         if spend < MIN_NOTIONAL:
             return None
-        return {"side": "buy", "symbol": SYMBOL,
+        return {"side": "buy", "client_id": cid, "symbol": SYMBOL,
                 "notional_quote_units": spend, "max_slippage_bps": MAX_SLIP_BPS}
 
-    def _sell_order(self, qty):
-        return {"side": "sell", "symbol": SYMBOL,
+    def _sell_order(self, qty, cid):
+        return {"side": "sell", "client_id": cid, "symbol": SYMBOL,
                 "qty": int(qty), "max_slippage_bps": MAX_SLIP_BPS}
+
+    def _apply_pending(self, pend, filled, seq):
+        """Apply (or drop) one pending order's state change after its fill."""
+        kind = pend["kind"]
+        if kind == "entry":
+            if filled:
+                # keep the decision bar/price so held-bar gates and the peak
+                # behave exactly as they did when every order filled
+                self._open_position(pend["entry_kind"], pend["mode"], pend["seq"], pend["price"])
+                self.trades_filled += 1
+        elif kind == "add":
+            if filled:
+                self.stage = pend["target_stage"]
+                self.trades_filled += 1
+        elif kind == "scale_out":
+            if filled:
+                self.scaled_out = True
+        elif kind == "exit":
+            if filled:
+                self._close_position(seq)
+            else:
+                self.pending_exit = None
+
+    def _process_fills(self, state, batch):
+        """Resolve last bar's pending orders from this batch's fills.
+
+        A fill confirms the state change recorded when the order was sent.
+        A rejection drops it: no stage, lock, streak or cooldown is consumed,
+        and the decision code below re-evaluates the signal on fresh data.
+        If a pending client_id is missing from the fills (the protocol
+        reports every order in the next batch, so this is only a safety
+        net), fall back to what the account shows.
+        """
+        if not self.pending:
+            return
+        seq = batch["seq"]
+        fills = {f.get("client_id"): f for f in batch.get("fills", [])}
+        holding = state.positions.get(SYMBOL)
+        for cid, pend in list(self.pending.items()):
+            fill = fills.get(cid)
+            if fill is not None:
+                self._apply_pending(pend, fill.get("status") == "filled", seq)
+            elif pend["kind"] == "entry":
+                self._apply_pending(pend, holding is not None, seq)
+            elif pend["kind"] == "add":
+                self._apply_pending(pend, holding is not None and holding.qty > pend["qty_before"], seq)
+            elif pend["kind"] == "scale_out":
+                self._apply_pending(pend, holding is not None and holding.qty < pend["qty_before"], seq)
+            elif pend["kind"] == "exit":
+                self._apply_pending(pend, holding is None, seq)
+            del self.pending[cid]
 
     def _open_position(self, kind, mode, seq, price):
         self.entry_kind = kind
@@ -183,6 +264,10 @@ class Bot:
 
     # ---------- main decision ----------
     def on_batch(self, state, batch):
+        # fills first: last bar's orders settle at this bar's open, and their
+        # outcome decides the bookkeeping before any new decision. This runs
+        # even when this batch carries no CBBTC bar.
+        self._process_fills(state, batch)
         bar = None
         for b in batch["bars"]:
             if b["symbol"] == SYMBOL:
@@ -219,6 +304,12 @@ class Bot:
         if self.mode is not None and holding is None:
             self._close_position(seq)
             holding = None
+        elif holding is not None and self.mode is None:
+            # safety net: a position exists but no fill opened it in our
+            # books (a fill record we somehow missed). Adopt it as a plain
+            # trend position so exits still guard it.
+            self._open_position("trend", "trend", seq, price)
+            self.trades_filled = max(self.trades_filled, 1)
         if state.warming_up:
             return []
 
@@ -258,19 +349,32 @@ class Bot:
                     reason = "stale"
             if reason:
                 self.pending_exit = (reason, unreal_bps, self.peak)
-                return [self._sell_order(holding.qty)]
+                cid = self._next_cid()
+                self.pending[cid] = {"kind": "exit"}
+                return [self._sell_order(holding.qty, cid)]
             if self.mode == "trend":
                 orders = []
+                scaled_this_bar = False
                 if not self.scaled_out and unreal_bps >= SCALE_OUT_AT_BPS:
                     sell_qty = int(holding.qty * SCALE_OUT_FRAC)
                     if sell_qty > 0 and state.value(SYMBOL, sell_qty) >= MIN_NOTIONAL:
-                        self.scaled_out = True
-                        orders.append(self._sell_order(sell_qty))
+                        cid = self._next_cid()
+                        self.pending[cid] = {"kind": "scale_out", "qty_before": holding.qty}
+                        orders.append(self._sell_order(sell_qty, cid))
+                        scaled_this_bar = True
+                # never add on the same bar as a scale-out: the sell and the
+                # buy would fight each other at the same open (and the buy
+                # cannot spend the sell's proceeds anyway). The add signal
+                # is simply re-evaluated next bar. Fallback positions stay
+                # small by design, so they never add either.
+                if scaled_this_bar or self.entry_kind == "fallback":
+                    return orders
                 if self.stage == 1 and held_bars >= 3 and breakout and trend_up:
                     spend = ADD1_TARGET * state.equity - value
-                    order = self._buy_order(state, spend)
+                    cid = self._next_cid()
+                    order = self._buy_order(state, spend, cid)
                     if order:
-                        self.stage = 2
+                        self.pending[cid] = {"kind": "add", "target_stage": 2, "qty_before": holding.qty}
                         orders.append(order)
                 elif self.stage == 2 and held_bars >= 20:
                     dip_bps = (self.peak - price) / self.peak * 10_000.0
@@ -279,9 +383,10 @@ class Bot:
                     cont = breakout and trend_up and held_bars >= 60
                     if dip_buy or cont:
                         spend = FULL_TARGET * state.equity - value
-                        order = self._buy_order(state, spend)
+                        cid = self._next_cid()
+                        order = self._buy_order(state, spend, cid)
                         if order:
-                            self.stage = 3
+                            self.pending[cid] = {"kind": "add", "target_stage": 3, "qty_before": holding.qty}
                             orders.append(order)
                 return orders
             return []
@@ -307,23 +412,55 @@ class Bot:
             lo_recent = min(self.closes[-13:])
             lo_prior = min(self.closes[-25:-13])
             hi12 = max(prior[-12:])
+            # the lower bound keeps the reversal door from catching a knife
+            # far below the slow trend: price must sit within 1% under the
+            # slow EMA (or above it, up to the existing +150 bps cap)
             rev_signal = (lo_recent > lo_prior and price > ef and ef_rising
-                          and price >= hi12 and er > 0.12 and price < es * (1 + 150.0 / 10_000.0))
+                          and price >= hi12 and er > 0.12 and price < es * (1 + 150.0 / 10_000.0)
+                          and price > es * 0.99)
+        # entries register a pending order only: the position opens in the
+        # books when the fill arrives next batch. A rejected entry leaves
+        # no cooldown and no streak change, and the signal is re-evaluated
+        # on the next bar.
         if trend_up and breakout and er > er_need and not guarded and price > es * (1 + band / 10_000.0):
-            order = self._buy_order(state, ENTRY_FRAC * state.equity)
+            cid = self._next_cid()
+            order = self._buy_order(state, ENTRY_FRAC * state.equity, cid)
             if order:
-                self._open_position("trend", "trend", seq, price)
+                self.pending[cid] = {"kind": "entry", "entry_kind": "trend", "mode": "trend",
+                                     "seq": seq, "price": price}
                 return [order]
         elif dip_signal and seq >= self.hard_cooldown_until:
-            order = self._buy_order(state, DIP_FRAC * state.equity)
+            cid = self._next_cid()
+            order = self._buy_order(state, DIP_FRAC * state.equity, cid)
             if order:
-                self._open_position("dip", "dip", seq, price)
+                self.pending[cid] = {"kind": "entry", "entry_kind": "dip", "mode": "dip",
+                                     "seq": seq, "price": price}
                 return [order]
         elif rev_signal and not guarded and seq >= self.hard_cooldown_until and seq >= self.reversal_cooldown_until:
-            order = self._buy_order(state, REVERSAL_FRAC * state.equity)
+            cid = self._next_cid()
+            order = self._buy_order(state, REVERSAL_FRAC * state.equity, cid)
             if order:
-                self._open_position("rev", "trend", seq, price)
+                self.pending[cid] = {"kind": "entry", "entry_kind": "rev", "mode": "trend",
+                                     "seq": seq, "price": price}
                 return [order]
+        elif self.trades_filled == 0:
+            # zero-trade guard: the race guardrail needs at least one filled
+            # trade. Late in the window with none filled, take one small
+            # long aligned with the trend (fast EMA above slow, price above
+            # fast); near the very end, take it regardless so the entry
+            # still qualifies. It runs as a normal trend position, so the
+            # usual hard stop and trailing exits guard it, but it never
+            # adds. On any window where a normal entry filled earlier this
+            # branch is unreachable.
+            bar_index = seq - state.warmup_bars
+            trend_aligned = ef > es and price > ef
+            if bar_index >= FALLBACK_BAR and (trend_aligned or bar_index >= FALLBACK_FORCE_BAR):
+                cid = self._next_cid()
+                order = self._buy_order(state, FALLBACK_FRAC * state.equity, cid)
+                if order:
+                    self.pending[cid] = {"kind": "entry", "entry_kind": "fallback", "mode": "trend",
+                                         "seq": seq, "price": price}
+                    return [order]
         return []
 
 
